@@ -14,12 +14,13 @@ const (
 	maxPullMessages  = 1000
 	maxAckIDsPerCall = 500
 	ackFlushInterval = 100 * time.Millisecond
-	pullTimeout      = 90 * time.Second
 	finalFlushLimit  = 30 * time.Second
 	defaultLease     = 60 * time.Second
 	minLease         = 10 * time.Second
 	maxLease         = 600 * time.Second
 )
+
+var pullTimeout = 90 * time.Second
 
 var errReceiveInProgress = errors.New("pubsub: Receive already in progress for this subscriber")
 

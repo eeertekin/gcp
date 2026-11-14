@@ -613,3 +613,33 @@ func TestReceiveNumGoroutines(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReceiveSurvivesRetriesPastPullTimeout(t *testing.T) {
+	defer pubsub.SetPullTimeoutForTest(50 * time.Millisecond)()
+	srv, c := pubsubtest.NewServer(t)
+	c.Retry = pubsub.RetryPolicy{MaxAttempts: 5, Initial: 40 * time.Millisecond, Max: 40 * time.Millisecond}
+	srv.CreateTopic("t")
+	srv.CreateSubscription("s", "t", pubsubtest.SubscriptionConfig{})
+	sub := c.Subscriber("s")
+	for range 4 {
+		srv.InjectFaults(pubsubtest.Fault{Verb: "pull", Status: 503, State: "UNAVAILABLE"})
+	}
+	srv.Publish("t", pubsubtest.Message{Data: []byte("x")})
+
+	got := make(chan string, 1)
+	r := startReceive(t, sub, func(ctx context.Context, m *pubsub.Message) {
+		m.Ack()
+		got <- string(m.Data)
+	})
+	select {
+	case d := <-got:
+		if d != "x" {
+			t.Fatalf("got %q", d)
+		}
+	case err := <-r.done:
+		t.Fatalf("Receive returned: %v", err)
+	}
+	if err := r.stop(t); err != nil {
+		t.Fatal(err)
+	}
+}

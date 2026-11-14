@@ -131,7 +131,7 @@ func (c *Client) call(ctx context.Context, name, verb string, in, out any) error
 		if err == nil || !retryable(err) || attempt >= c.Retry.MaxAttempts || ctx.Err() != nil {
 			return err
 		}
-		if err := sleep(ctx, jitter(delay)); err != nil {
+		if sleep(ctx, jitter(delay)) != nil {
 			return err
 		}
 		delay = c.Retry.next(delay)
