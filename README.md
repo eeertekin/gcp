@@ -35,15 +35,17 @@ option/            shared client options (credentials, endpoint, HTTP client)
 civil/             DATE / TIME / DATETIME values (mirrors cloud.google.com/go/civil)
 googleapi/         HTTP error type (mirrors google.golang.org/api/googleapi)
 iterator/          iterator.Done (mirrors google.golang.org/api/iterator)
+durationpb/        Duration values (mirrors google.golang.org/protobuf/types/known/durationpb)
 bigquery/          BigQuery REST client
 └── bigquerytest/  in-process fake server for tests
 storage/           Cloud Storage JSON API client + V4 signed URLs
 └── storagetest/   in-process fake server for tests
-pubsub/            Pub/Sub REST client (publish + subscribe)
+pubsub/            Pub/Sub REST client (publish + subscribe + create topic/subscription)
+├── apiv1/pubsubpb/ admin request types (mirrors cloud.google.com/go/pubsub/v2/apiv1/pubsubpb)
 └── pubsubtest/    in-process fake server for tests
 ```
 
-Each service package is self-contained (its own auth and retry code), so you can copy a single folder into another project together with `option` (BigQuery also needs `civil`, `googleapi` and `iterator`).
+Each service package is self-contained (its own auth and retry code), so you can copy a single folder into another project together with `option` (BigQuery also needs `civil`, `googleapi` and `iterator`; Pub/Sub needs `durationpb`).
 
 ## Authentication
 
@@ -165,7 +167,22 @@ sub := client.Subscriber("demo-sub")
 err = sub.Receive(ctx, func(ctx context.Context, m *pubsub.Message) {
 	m.Ack()
 })
+
+topic, err := client.TopicAdminClient.CreateTopic(ctx, &pubsubpb.Topic{Name: "projects/my-proj/topics/demo"})
+created, err := client.SubscriptionAdminClient.CreateSubscription(ctx, &pubsubpb.Subscription{
+	Name:               "projects/my-proj/subscriptions/demo-sub",
+	Topic:              "projects/my-proj/topics/demo",
+	AckDeadlineSeconds: 30,
+	ExpirationPolicy:   &pubsubpb.ExpirationPolicy{Ttl: durationpb.New(24 * time.Hour)},
+})
 ```
+
+**Admin**
+
+- `TopicAdminClient.CreateTopic` with `Name`.
+- `SubscriptionAdminClient.CreateSubscription` with `Name`, `Topic`, `AckDeadlineSeconds`, `EnableMessageOrdering`, `DeadLetterPolicy` and `ExpirationPolicy`; returns the subscription with server defaults filled in.
+- `ExpirationPolicy`: `nil` gets the service default (deleted after 31 days without activity), `&pubsubpb.ExpirationPolicy{}` never expires, and `Ttl` sets the inactivity window (at least 1 day).
+- Safe to retry: if a retry after a lost response hits `ALREADY_EXISTS`, the client fetches the resource and returns it (a subscription only when it is attached to the requested topic).
 
 **Publisher**
 
@@ -187,7 +204,8 @@ err = sub.Receive(ctx, func(ctx context.Context, m *pubsub.Message) {
 **Differences from the official SDK**
 
 - Uses REST pull instead of gRPC streaming pull (gRPC isn't practical with stdlib only). Slightly more latency per round-trip, otherwise equivalent.
-- Not implemented: `AckWithResult` / exactly-once delivery, compression, per-stream flow control.
+- Not implemented: `AckWithResult` / exactly-once delivery, compression, per-stream flow control, and admin calls other than `CreateTopic` and `CreateSubscription`.
+- Admin calls take no `gax.CallOption` arguments.
 - Publish retries are bounded by `Client.Retry.MaxAttempts` (default 10) as well as `PublishSettings.Timeout`.
 - On shutdown, messages still queued behind a busy ordering key are nacked for redelivery.
 
@@ -205,7 +223,7 @@ srv.CreateSubscription("s", "t", pubsubtest.SubscriptionConfig{})
 |---|---|
 | `bigquery` | 59 (incl. paging, deadline-bounded polling, cancel, idempotent retry, ADC) |
 | `storage` | 85 (incl. Google's V4 signing conformance suite, HMAC signed URL known answers, ADC, JSON object operations, and a gRPC suite that runs against both `storagetest` and a real gRPC server) |
-| `pubsub` | 46 (incl. a 600-message end-to-end publish → receive, ADC) |
+| `pubsub` | 52 (incl. a 600-message end-to-end publish → receive, retried topic/subscription create, ADC) |
 
 ```sh
 go test -race -timeout 15s ./...
@@ -215,4 +233,4 @@ The gRPC suite can also run against an external `google.storage.v2` server: `STO
 
 `storagetest` verifies HMAC signed URLs made with the key from `Server.HMACKey()`; they can also be checked against real GCS: `STORAGE_HMAC_TEST_BUCKET=<bucket> STORAGE_HMAC_TEST_OBJECT=<object> STORAGE_HMAC_TEST_ACCESS_ID=<access id> STORAGE_HMAC_TEST_SECRET=<secret> go test ./storage -run TestSignedURLHMACLive`.
 
-The suites were mutation-checked: deliberately breaking core behaviors (resumable upload probing, signed content type, lease extension, flow control, ordered publishing, nack-on-shutdown, deadline-bounded query polling) makes the corresponding tests fail.
+The suites were mutation-checked: deliberately breaking core behaviors (resumable upload probing, signed content type, lease extension, flow control, ordered publishing, nack-on-shutdown, deadline-bounded query polling, retried topic/subscription create) makes the corresponding tests fail.

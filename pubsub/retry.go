@@ -49,6 +49,25 @@ func retryable(err error) bool {
 	return false
 }
 
+// mayHaveApplied reports whether the server may have committed the call before
+// the response was lost.
+func mayHaveApplied(err error) bool {
+	var tErr *transportError
+	var apiErr *APIError
+	switch {
+	case errors.As(err, &tErr):
+		return true
+	case errors.As(err, &apiErr):
+		return apiErr.Code == http.StatusRequestTimeout || apiErr.Code >= 500
+	}
+	return false
+}
+
+func alreadyExists(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && (apiErr.Status == "ALREADY_EXISTS" || apiErr.Status == "" && apiErr.Code == http.StatusConflict)
+}
+
 func (p RetryPolicy) next(d time.Duration) time.Duration {
 	d *= 2
 	if p.Max > 0 && d > p.Max {

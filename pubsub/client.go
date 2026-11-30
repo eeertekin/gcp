@@ -22,7 +22,9 @@ const (
 var ErrEmptyProjectID = errors.New("pubsub: projectID string is empty")
 
 type Client struct {
-	Retry RetryPolicy
+	Retry                   RetryPolicy
+	TopicAdminClient        *TopicAdminClient
+	SubscriptionAdminClient *SubscriptionAdminClient
 
 	projectID    string
 	quotaProject string
@@ -64,14 +66,17 @@ func NewClient(ctx context.Context, projectID string, opts ...option.ClientOptio
 		endpoint = "https://" + endpoint
 	}
 
-	return &Client{
+	c := &Client{
 		Retry:        defaultRetryPolicy(),
 		projectID:    projectID,
 		quotaProject: creds.quotaProject,
 		endpoint:     endpoint,
 		http:         hc,
 		tokens:       creds.tokens,
-	}, nil
+	}
+	c.TopicAdminClient = &TopicAdminClient{c: c}
+	c.SubscriptionAdminClient = &SubscriptionAdminClient{c: c}
+	return c, nil
 }
 
 func (c *Client) Project() string {
@@ -116,18 +121,29 @@ func resourcePath(name string) string {
 	return strings.Join(segs, "/")
 }
 
-// call sends a JSON request, retrying transient failures until the policy's
-// attempts are used up or ctx is done.
+func (c *Client) url(name, verb string) string {
+	u := c.endpoint + "/v1/" + resourcePath(name)
+	if verb != "" {
+		u += ":" + verb
+	}
+	return u
+}
+
 func (c *Client) call(ctx context.Context, name, verb string, in, out any) error {
 	payload, err := json.Marshal(in)
 	if err != nil {
 		return err
 	}
-	u := c.endpoint + "/v1/" + resourcePath(name) + ":" + verb
+	u := c.url(name, verb)
+	return c.retry(ctx, func() error { return c.attempt(ctx, http.MethodPost, u, payload, out) })
+}
 
+// retry runs f until it succeeds, fails permanently, the policy's attempts are
+// used up, or ctx is done.
+func (c *Client) retry(ctx context.Context, f func() error) error {
 	delay := c.Retry.Initial
 	for attempt := 1; ; attempt++ {
-		err := c.attempt(ctx, u, payload, out)
+		err := f()
 		if err == nil || !retryable(err) || attempt >= c.Retry.MaxAttempts || ctx.Err() != nil {
 			return err
 		}
@@ -138,8 +154,12 @@ func (c *Client) call(ctx context.Context, name, verb string, in, out any) error
 	}
 }
 
-func (c *Client) attempt(ctx context.Context, u string, payload []byte, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+func (c *Client) attempt(ctx context.Context, method, u string, payload []byte, out any) error {
+	var body io.Reader
+	if payload != nil {
+		body = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
 	if err != nil {
 		return err
 	}
@@ -148,7 +168,9 @@ func (c *Client) attempt(ctx context.Context, u string, payload []byte, out any)
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if c.quotaProject != "" {
 		req.Header.Set("X-Goog-User-Project", c.quotaProject)
 	}

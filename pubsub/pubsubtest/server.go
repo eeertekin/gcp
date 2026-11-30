@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,12 +43,21 @@ type Message struct {
 }
 
 type SubscriptionConfig struct {
-	AckDeadline time.Duration
-	DeadLetter  bool
+	AckDeadline           time.Duration
+	DeadLetter            bool
+	DeadLetterTopic       string
+	MaxDeliveryAttempts   int
+	EnableMessageOrdering bool
+	// ExpirationTTL 0 means the subscription never expires. Subscriptions
+	// created through the API without a policy get DefaultExpirationTTL.
+	ExpirationTTL time.Duration
 }
 
+const DefaultExpirationTTL = 31 * 24 * time.Hour
+
 // Fault is consumed by the first API call whose verb matches Verb ("" matches
-// any verb: publish, pull, acknowledge, modifyAckDeadline).
+// any verb: publish, pull, acknowledge, modifyAckDeadline, and create or get
+// for a topic or subscription PUT or GET).
 type Fault struct {
 	Verb       string
 	Status     int
@@ -64,11 +74,10 @@ type delivery struct {
 }
 
 type subscription struct {
-	topic      string
-	deadline   time.Duration
-	deadLetter bool
-	queue      []*delivery
-	acked      []string
+	topic string
+	cfg   SubscriptionConfig
+	queue []*delivery
+	acked []string
 }
 
 type Server struct {
@@ -121,7 +130,11 @@ func NewServer(t testing.TB) (*Server, *pubsub.Client) {
 	mux.HandleFunc("GET /computeMetadata/v1/project/project-id", s.handleMetadataProject)
 	mux.HandleFunc("GET /computeMetadata/v1/instance/service-accounts/default/token", s.handleMetadataToken)
 	mux.HandleFunc("POST /v1/projects/{p}/topics/{rest}", s.api(s.handlePublish))
+	mux.HandleFunc("PUT /v1/projects/{p}/topics/{rest}", s.api(s.handleCreateTopic))
+	mux.HandleFunc("GET /v1/projects/{p}/topics/{rest}", s.api(s.handleGetTopic))
 	mux.HandleFunc("POST /v1/projects/{p}/subscriptions/{rest}", s.api(s.handleSubscription))
+	mux.HandleFunc("PUT /v1/projects/{p}/subscriptions/{rest}", s.api(s.handleCreateSubscription))
+	mux.HandleFunc("GET /v1/projects/{p}/subscriptions/{rest}", s.api(s.handleGetSubscription))
 	s.srv = httptest.NewServer(mux)
 	t.Cleanup(s.srv.Close)
 
@@ -195,13 +208,31 @@ func (s *Server) CreateTopic(id string) {
 	s.topics[topicName(id)] = nil
 }
 
+func (s *Server) TopicExists(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.topics[topicName(id)]
+	return ok
+}
+
 func (s *Server) CreateSubscription(id, topicID string, cfg SubscriptionConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cfg.AckDeadline <= 0 {
 		cfg.AckDeadline = 10 * time.Second
 	}
-	s.subs[subName(id)] = &subscription{topic: topicName(topicID), deadline: cfg.AckDeadline, deadLetter: cfg.DeadLetter}
+	s.subs[subName(id)] = &subscription{topic: topicName(topicID), cfg: cfg}
+}
+
+// Subscription returns the stored topic ID and config of a subscription.
+func (s *Server) Subscription(id string) (topicID string, cfg SubscriptionConfig, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sub, ok := s.subs[subName(id)]
+	if !ok {
+		return "", SubscriptionConfig{}, false
+	}
+	return strings.TrimPrefix(sub.topic, topicName("")), sub.cfg, true
 }
 
 func (s *Server) SetPullWait(d time.Duration) {
@@ -306,9 +337,14 @@ func (s *Server) MaxConcurrentPublishesPerKey() int {
 
 func (s *Server) api(h func(w http.ResponseWriter, r *http.Request, name, verb string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rest := r.PathValue("rest")
-		i := strings.LastIndex(rest, ":")
-		if i < 0 {
+		rest, verb := r.PathValue("rest"), ""
+		if i := strings.LastIndex(rest, ":"); i >= 0 {
+			rest, verb = rest[:i], rest[i+1:]
+		} else if r.Method == http.MethodPut {
+			verb = "create"
+		} else if r.Method == http.MethodGet {
+			verb = "get"
+		} else {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "unknown method")
 			return
 		}
@@ -316,8 +352,7 @@ func (s *Server) api(h func(w http.ResponseWriter, r *http.Request, name, verb s
 		if strings.Contains(r.URL.Path, "/subscriptions/") {
 			kind = "subscriptions"
 		}
-		name := "projects/" + r.PathValue("p") + "/" + kind + "/" + rest[:i]
-		verb := rest[i+1:]
+		name := "projects/" + r.PathValue("p") + "/" + kind + "/" + rest
 
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -554,6 +589,175 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request, name
 	}
 }
 
+func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request, name, verb string) {
+	if verb != "create" {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "unknown method "+verb)
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		return
+	}
+	if req.Name != "" && req.Name != name {
+		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "name in body does not match the URL")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.topics[name]; ok {
+		writeError(w, http.StatusConflict, "ALREADY_EXISTS", "Resource already exists in the project (resource="+name+")")
+		return
+	}
+	s.topics[name] = nil
+	writeJSON(w, map[string]any{"name": name, "state": "ACTIVE"})
+}
+
+func (s *Server) handleGetTopic(w http.ResponseWriter, r *http.Request, name, verb string) {
+	if verb != "get" {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "unknown method "+verb)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.topics[name]; !ok {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Resource not found (resource="+name+")")
+		return
+	}
+	writeJSON(w, map[string]any{"name": name, "state": "ACTIVE"})
+}
+
+type wireSubscription struct {
+	Name                  string                `json:"name"`
+	Topic                 string                `json:"topic"`
+	AckDeadlineSeconds    int                   `json:"ackDeadlineSeconds"`
+	EnableMessageOrdering bool                  `json:"enableMessageOrdering,omitempty"`
+	DeadLetterPolicy      *wireDeadLetterPolicy `json:"deadLetterPolicy,omitempty"`
+	ExpirationPolicy      *wireExpirationPolicy `json:"expirationPolicy,omitempty"`
+	State                 string                `json:"state,omitempty"`
+}
+
+type wireExpirationPolicy struct {
+	Ttl string `json:"ttl,omitempty"`
+}
+
+// parseProtoDuration accepts only the protobuf JSON form ("86400s", "1.5s").
+func parseProtoDuration(s string) (time.Duration, error) {
+	num, ok := strings.CutSuffix(s, "s")
+	if !ok || num == "" || strings.Trim(num, "-0123456789.") != "" {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return time.ParseDuration(s)
+}
+
+type wireDeadLetterPolicy struct {
+	DeadLetterTopic     string `json:"deadLetterTopic"`
+	MaxDeliveryAttempts int    `json:"maxDeliveryAttempts"`
+}
+
+func subscriptionJSON(name string, sub *subscription) wireSubscription {
+	out := wireSubscription{
+		Name:                  name,
+		Topic:                 sub.topic,
+		AckDeadlineSeconds:    int(sub.cfg.AckDeadline / time.Second),
+		EnableMessageOrdering: sub.cfg.EnableMessageOrdering,
+		State:                 "ACTIVE",
+	}
+	if sub.cfg.DeadLetterTopic != "" {
+		out.DeadLetterPolicy = &wireDeadLetterPolicy{sub.cfg.DeadLetterTopic, sub.cfg.MaxDeliveryAttempts}
+	}
+	out.ExpirationPolicy = &wireExpirationPolicy{}
+	if ttl := sub.cfg.ExpirationTTL; ttl > 0 {
+		out.ExpirationPolicy.Ttl = strconv.FormatFloat(ttl.Seconds(), 'f', -1, 64) + "s"
+	}
+	return out
+}
+
+func (s *Server) handleCreateSubscription(w http.ResponseWriter, r *http.Request, name, verb string) {
+	if verb != "create" {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "unknown method "+verb)
+		return
+	}
+	var req wireSubscription
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		return
+	}
+	if req.Name != "" && req.Name != name {
+		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "name in body does not match the URL")
+		return
+	}
+	if req.AckDeadlineSeconds == 0 {
+		req.AckDeadlineSeconds = 10
+	}
+	if req.AckDeadlineSeconds < 10 || req.AckDeadlineSeconds > 600 {
+		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "ackDeadlineSeconds must be within [10, 600]")
+		return
+	}
+	cfg := SubscriptionConfig{
+		AckDeadline:           time.Duration(req.AckDeadlineSeconds) * time.Second,
+		EnableMessageOrdering: req.EnableMessageOrdering,
+	}
+	if p := req.DeadLetterPolicy; p != nil && p.DeadLetterTopic != "" {
+		if p.MaxDeliveryAttempts == 0 {
+			p.MaxDeliveryAttempts = 5
+		}
+		if p.MaxDeliveryAttempts < 5 || p.MaxDeliveryAttempts > 100 {
+			writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "maxDeliveryAttempts must be within [5, 100]")
+			return
+		}
+		cfg.DeadLetter = true
+		cfg.DeadLetterTopic = p.DeadLetterTopic
+		cfg.MaxDeliveryAttempts = p.MaxDeliveryAttempts
+	}
+	switch p := req.ExpirationPolicy; {
+	case p == nil:
+		cfg.ExpirationTTL = DefaultExpirationTTL
+	case p.Ttl != "":
+		ttl, err := parseProtoDuration(p.Ttl)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "expirationPolicy.ttl: "+err.Error())
+			return
+		}
+		if ttl < 24*time.Hour {
+			writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "expirationPolicy.ttl must be at least 1 day")
+			return
+		}
+		cfg.ExpirationTTL = ttl
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.topics[req.Topic]; !ok {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Resource not found (resource="+req.Topic+")")
+		return
+	}
+	if _, ok := s.subs[name]; ok {
+		writeError(w, http.StatusConflict, "ALREADY_EXISTS", "Resource already exists in the project (resource="+name+")")
+		return
+	}
+	sub := &subscription{topic: req.Topic, cfg: cfg}
+	s.subs[name] = sub
+	writeJSON(w, subscriptionJSON(name, sub))
+}
+
+func (s *Server) handleGetSubscription(w http.ResponseWriter, r *http.Request, name, verb string) {
+	if verb != "get" {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "unknown method "+verb)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sub, ok := s.subs[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "Resource not found (resource="+name+")")
+		return
+	}
+	writeJSON(w, subscriptionJSON(name, sub))
+}
+
 type receivedMessage struct {
 	AckID           string      `json:"ackId"`
 	Message         wireMessage `json:"message"`
@@ -576,7 +780,7 @@ func (s *Server) pull(ctx context.Context, sub *subscription, n int) []receivedM
 			}
 			d.attempts++
 			d.ackID = fmt.Sprintf("ack-%s-%d", d.msg.ID, d.attempts)
-			d.leasedUntil = now.Add(sub.deadline)
+			d.leasedUntil = now.Add(sub.cfg.AckDeadline)
 			rm := receivedMessage{AckID: d.ackID, Message: wireMessage{
 				Data:        base64.StdEncoding.EncodeToString(d.msg.Data),
 				Attributes:  d.msg.Attributes,
@@ -584,7 +788,7 @@ func (s *Server) pull(ctx context.Context, sub *subscription, n int) []receivedM
 				MessageID:   d.msg.ID,
 				PublishTime: d.msg.PublishTime.Format(time.RFC3339Nano),
 			}}
-			if sub.deadLetter {
+			if sub.cfg.DeadLetter {
 				rm.DeliveryAttempt = d.attempts
 			}
 			out = append(out, rm)
